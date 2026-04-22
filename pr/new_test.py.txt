@@ -1,0 +1,151 @@
+import warnings
+warnings.filterwarnings("ignore", message="FNV hashing is not implemented in Numba")
+
+import os
+import time
+import shutil
+import numpy as np
+import librosa
+import sounddevice as sd
+import soundfile as sf
+import tensorflow as tf
+from datetime import datetime
+from multiprocessing import Process
+
+# === 參數設定 ===
+chunk_seconds = 5
+sample_rate = 16000
+channels = 1
+sr = 16000
+duration = 5
+n_mels = 128
+n_fft = 2048
+hop_length = 512
+expected_frames = 215  # 確保與模型輸入一致
+
+output_dir = "/home/mic-710ail/Desktop/test/chunks"
+processed_dir = "/home/mic-710ail/Desktop/test/processed"
+log_file = "/home/mic-710ail/Desktop/test/predict_log.txt"
+model_path = "/home/mic-710ail/Desktop/test/sound_model/simple/best_model.h5"
+
+os.makedirs(output_dir, exist_ok=True)
+os.makedirs(processed_dir, exist_ok=True)
+os.makedirs(os.path.dirname(log_file), exist_ok=True)
+
+# === 自動尋找輸入裝置 ===
+def find_input_device(name_keywords=["USB", "ReSpeaker", "Audio"]):
+    devices = sd.query_devices()
+    for i, dev in enumerate(devices):
+        if dev["max_input_channels"] > 0:
+            for keyword in name_keywords:
+                if keyword.lower() in dev["name"].lower():
+                    print(f"🎧 偵測到輸入裝置: {dev['name']} (index {i})")
+                    return i
+    raise RuntimeError("❌ 沒有找到符合的輸入錄音裝置！請確認麥克風已插上")
+
+# 自動設定錄音設備
+YOUR_INPUT_DEVICE_ID = find_input_device()
+sd.default.device = (YOUR_INPUT_DEVICE_ID, None)
+sd.default.samplerate = sample_rate
+sd.default.channels = channels
+
+# === 錄音函數 ===
+def record_audio():
+    print("🎙 開始錄音（每 5 秒保存一次）")
+    i = 0
+    try:
+        while True:
+            print(f"錄製 chunk_{i}.wav ...")
+            recording = sd.rec(int(chunk_seconds * sample_rate))
+            sd.wait()
+            filename = os.path.join(output_dir, f"chunk_{i}.wav")
+            sf.write(filename, recording, sample_rate)
+            time.sleep(0.1)
+            print(f"✅ 保存完成: {filename} （可供推理使用）")
+            i += 1
+    except KeyboardInterrupt:
+        print("⛔ 錄音中止")
+
+# === 特徵擷取 ===
+def extract_mel_spectrogram(file_path):
+    print(f"📥 讀取音訊檔案: {file_path}")
+    y, _ = librosa.load(file_path, sr=sr)
+    if librosa.get_duration(y=y, sr=sr) < duration:
+        pad_total = duration * sr - len(y)
+        y = np.pad(y, (pad_total // 2, pad_total - pad_total // 2), mode='constant')
+    y = y[:int(duration * sr)]
+
+    m = librosa.feature.melspectrogram(y=y, sr=sr, n_fft=n_fft,
+                                       hop_length=hop_length, n_mels=n_mels)
+    log_m = librosa.power_to_db(m, ref=np.max)
+
+    cur = log_m.shape[1]
+    if cur < expected_frames:
+        pad = expected_frames - cur
+        log_m = np.pad(log_m, ((0, 0), (pad // 2, pad - pad // 2)), constant_values=log_m.min())
+    elif cur > expected_frames:
+        log_m = log_m[:, :expected_frames]
+
+    print(f"✅ 產生 mel spectrogram: shape = {log_m.shape}")
+    return log_m
+
+# === 載入模型 ===
+def safe_load_model(path):
+    print("📦 載入模型中…")
+    model = tf.keras.models.load_model(path, compile=False)
+    print(f"✅ 模型載入完成，輸入 shape: {model.input_shape}")
+    return model
+
+# === 推理單一音檔 ===
+def predict_single_file(model, file_path):
+    mel = extract_mel_spectrogram(file_path)
+    x = mel[np.newaxis, ..., np.newaxis]
+    print(f"🧠 預測中... 輸入 shape = {x.shape}")
+    pred = model.predict(x)
+    return np.argmax(pred, axis=1)[0]
+
+# === 推理主迴圈 ===
+def inference_loop():
+    try:
+        model = safe_load_model(model_path)
+        print("🚀 開始即時推理…")
+        while True:
+            for fname in sorted(os.listdir(output_dir)):
+                if not fname.endswith(".wav"):
+                    continue
+                path = os.path.join(output_dir, fname)
+                dst = os.path.join(processed_dir, fname)
+                try:
+                    print(f"🧾 處理檔案: {fname}")
+                    start = time.time()
+                    cls = predict_single_file(model, path)
+                    label = '摔倒聲' if cls == 0 else '非摔倒聲'
+                    elapsed = time.time() - start
+                    ts_start = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    ts_end = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+                    print(f"📄 {fname} → {label} （{elapsed:.2f}s）")
+                    with open(log_file, 'a', encoding='utf-8') as f:
+                        f.write(f"{fname}\t{label}\tclass:{cls}\n")
+                        f.write(f"start:{ts_start}\tend:{ts_end}\telapsed:{elapsed:.2f}s\n\n")
+
+                    shutil.move(path, dst)
+                    print(f"📂 已移動至 {dst}")
+
+                except Exception as e:
+                    print(f"❌ 推理錯誤 [{fname}]: {e}")
+            time.sleep(1)
+    except Exception as e:
+        print(f"❌ 推理主迴圈發生錯誤: {e}")
+
+# === 主程式 ===
+if __name__ == "__main__":
+    p1 = Process(target=record_audio)
+    p2 = Process(target=inference_loop)
+    p1.start()
+    p2.start()
+    try:
+        p1.join()
+        p2.join()
+    except KeyboardInterrupt:
+        print("程序終止")
